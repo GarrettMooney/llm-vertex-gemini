@@ -5,9 +5,13 @@ import httpx
 import ijson
 import json
 import llm
+import os
 import re
 from pydantic import Field, create_model
 from typing import Optional
+
+import google.auth
+import google.auth.transport.requests
 
 SAFETY_SETTINGS = [
     {
@@ -94,16 +98,6 @@ MODEL_THINKING_LEVELS = {
     "gemini-3.1-pro-preview-customtools": ["low", "medium", "high"],
 }
 
-NO_VISION_MODELS = {"gemma-3-1b-it", "gemma-3n-e4b-it"}
-
-NO_MEDIA_RESOLUTION_MODELS = {
-    "gemma-3-1b-it",
-    "gemma-3-4b-it",
-    "gemma-3-12b-it",
-    "gemma-3-27b-it",
-    "gemma-3n-e4b-it",
-}
-
 
 class MediaResolution(str, Enum):
     """Allowed media resolution values for Gemini models."""
@@ -152,9 +146,42 @@ ATTACHMENT_TYPES = {
 }
 
 
+def _get_vertex_config():
+    """Get Vertex AI project and location from environment or ADC."""
+    project = os.environ.get("GOOGLE_CLOUD_PROJECT") or os.environ.get(
+        "VERTEX_PROJECT"
+    )
+    if not project:
+        _, project = google.auth.default()
+    if not project:
+        raise click.ClickException(
+            "Set GOOGLE_CLOUD_PROJECT or VERTEX_PROJECT environment variable, "
+            "or configure a default project via gcloud"
+        )
+    location = os.environ.get("VERTEX_LOCATION", "us-central1")
+    return project, location
+
+
+def _get_auth_headers():
+    """Get Authorization header using Application Default Credentials."""
+    credentials, _ = google.auth.default(
+        scopes=["https://www.googleapis.com/auth/cloud-platform"]
+    )
+    credentials.refresh(google.auth.transport.requests.Request())
+    return {"Authorization": f"Bearer {credentials.token}"}
+
+
+def _vertex_url(location, project, model_id, method):
+    """Build a Vertex AI endpoint URL."""
+    return (
+        f"https://{location}-aiplatform.googleapis.com/v1beta1"
+        f"/projects/{project}/locations/{location}"
+        f"/publishers/google/models/{model_id}:{method}"
+    )
+
+
 @llm.hookimpl
 def register_models(register):
-    # Register both sync and async versions of each model
     for model_id in (
         "gemini-pro",
         "gemini-1.5-pro-latest",
@@ -165,79 +192,52 @@ def register_models(register):
         "gemini-1.5-flash-002",
         "gemini-1.5-flash-8b-latest",
         "gemini-1.5-flash-8b-001",
-        "gemini-exp-1114",
-        "gemini-exp-1121",
-        "gemini-exp-1206",
         "gemini-2.0-flash-exp",
-        "learnlm-1.5-pro-experimental",
-        # Gemma 3 models:
-        "gemma-3-1b-it",
-        "gemma-3-4b-it",
-        "gemma-3-12b-it",  # 12th March 2025
-        "gemma-3-27b-it",
-        "gemma-3n-e4b-it",  # 20th May 2025
         "gemini-2.0-flash-thinking-exp-1219",
         "gemini-2.0-flash-thinking-exp-01-21",
-        # Released 5th Feb 2025:
         "gemini-2.0-flash",
         "gemini-2.0-pro-exp-02-05",
-        # Released 25th Feb 2025:
         "gemini-2.0-flash-lite",
-        # 25th March 2025:
         "gemini-2.5-pro-exp-03-25",
-        # 4th April 2025 (paid):
         "gemini-2.5-pro-preview-03-25",
-        # 17th April 2025:
         "gemini-2.5-flash-preview-04-17",
-        # 6th May 2025:
         "gemini-2.5-pro-preview-05-06",
-        # 20th May 2025:
         "gemini-2.5-flash-preview-05-20",
-        # 5th June 2025:
         "gemini-2.5-pro-preview-06-05",
         "gemini-2.5-flash",
         "gemini-2.5-pro",
-        # 22nd July 2025:
         "gemini-2.5-flash-lite",
-        # 25th Spetember 2025:
         "gemini-flash-latest",
         "gemini-flash-lite-latest",
         "gemini-2.5-flash-preview-09-2025",
         "gemini-2.5-flash-lite-preview-09-2025",
-        # 18th November 2025:
         "gemini-3-pro-preview",
-        # 17th December 2025:
         "gemini-3-flash-preview",
-        # 19th February 2026
         "gemini-3.1-pro-preview",
         "gemini-3.1-pro-preview-customtools",
     ):
         can_google_search = model_id in GOOGLE_SEARCH_MODELS
         can_thinking_budget = model_id in THINKING_BUDGET_MODELS
         thinking_levels = MODEL_THINKING_LEVELS.get(model_id)
-        can_vision = model_id not in NO_VISION_MODELS
-        can_schema = "flash-thinking" not in model_id and "gemma-3" not in model_id
-        can_media_resolution = model_id not in NO_MEDIA_RESOLUTION_MODELS
+        can_schema = "flash-thinking" not in model_id
+        can_media_resolution = True
         register(
-            GeminiPro(
+            VertexGemini(
                 model_id,
-                can_vision=can_vision,
                 can_google_search=can_google_search,
                 can_thinking_budget=can_thinking_budget,
                 thinking_levels=thinking_levels,
                 can_schema=can_schema,
                 can_media_resolution=can_media_resolution,
             ),
-            AsyncGeminiPro(
+            AsyncVertexGemini(
                 model_id,
-                can_vision=can_vision,
                 can_google_search=can_google_search,
                 can_thinking_budget=can_thinking_budget,
                 thinking_levels=thinking_levels,
                 can_schema=can_schema,
                 can_media_resolution=can_media_resolution,
             ),
-            aliases=(model_id,),
         )
 
 
@@ -317,15 +317,12 @@ def _resolve_refs(schema, defs, expansion_stack=None):
                     if def_name in expansion_stack:
                         # Determine if this is direct or indirect recursion
                         if expansion_stack[-1] == def_name:
-                            # Direct recursion: the definition references itself
                             raise ValueError(
                                 f"Recursive schema detected: '{def_name}' directly references itself. "
                                 f"The Gemini API does not support recursive Pydantic models. "
                                 f"Please use a non-recursive schema structure."
                             )
                         else:
-                            # Indirect recursion: the class being referenced is earlier in the stack
-                            # The last item in expansion_stack is the immediate class that references def_name
                             intermediate = expansion_stack[-1]
                             raise ValueError(
                                 f"Recursive schema detected: '{def_name}' indirectly references itself through '{intermediate}'. "
@@ -333,18 +330,13 @@ def _resolve_refs(schema, defs, expansion_stack=None):
                                 f"Please use a non-recursive schema structure."
                             )
 
-                    # Add this definition to the expansion stack
                     expansion_stack.append(def_name)
-                    # Replace the $ref with the actual definition
                     resolved = copy.deepcopy(defs[def_name])
                     schema.update(resolved)
-                    # Resolve any nested refs in the newly added definition
                     _resolve_refs(schema, defs, expansion_stack)
-                    # Remove from stack after processing
                     expansion_stack.pop()
                     return
 
-        # Recursively resolve refs in nested structures
         for value in schema.values():
             _resolve_refs(value, defs, expansion_stack)
     elif isinstance(schema, list):
@@ -352,9 +344,7 @@ def _resolve_refs(schema, defs, expansion_stack=None):
             _resolve_refs(item, defs, expansion_stack)
 
 
-class _SharedGemini:
-    needs_key = "gemini"
-    key_env_var = "LLM_GEMINI_KEY"
+class _SharedVertexGemini:
     can_stream = True
     supports_schema = True
     supports_tools = True
@@ -431,7 +421,7 @@ class _SharedGemini:
         can_schema=False,
         can_media_resolution=True,
     ):
-        self.model_id = "gemini/{}".format(gemini_model_id)
+        self.model_id = "vertex/{}".format(gemini_model_id)
         self.gemini_model_id = gemini_model_id
         self.can_google_search = can_google_search
         self.supports_schema = can_schema
@@ -461,7 +451,6 @@ class _SharedGemini:
             )
 
         if thinking_levels:
-            # Create a dynamic enum with only the supported levels
             ThinkingLevelEnum = Enum(
                 "ThinkingLevel",
                 {level.upper(): level for level in thinking_levels},
@@ -535,7 +524,6 @@ class _SharedGemini:
                                 "args": tool_call.arguments,
                             }
                         }
-                        # Include thought signature if present (required for Gemini 3 models)
                         if hasattr(tool_call, "thought_signature"):
                             fc_part["thoughtSignature"] = tool_call.thought_signature
                         model_parts.append(fc_part)
@@ -591,7 +579,7 @@ class _SharedGemini:
         if prompt.options and self.can_google_search and prompt.options.google_search:
             tool_name = (
                 "google_search_retrieval"
-                if self.model_id in GOOGLE_SEARCH_MODELS_USING_SEARCH_RETRIEVAL
+                if self.gemini_model_id in GOOGLE_SEARCH_MODELS_USING_SEARCH_RETRIEVAL
                 else "google_search"
             )
             tools.append({tool_name: {}})
@@ -634,7 +622,6 @@ class _SharedGemini:
             self.thinking_levels
             and getattr(prompt.options, "thinking_level", None) is not None
         ):
-            # Get the string value from the enum
             thinking_level = prompt.options.thinking_level
             if hasattr(thinking_level, "value"):
                 thinking_level = thinking_level.value
@@ -657,19 +644,6 @@ class _SharedGemini:
                 if config_value is not None:
                     generation_config[other_key] = config_value
 
-        has_youtube = any(
-            attachment.url and is_youtube_url(attachment.url)
-            for attachment in prompt.attachments
-        ) or (
-            conversation
-            and any(
-                attachment.url and is_youtube_url(attachment.url)
-                for response in conversation.responses
-                for attachment in response.attachments
-            )
-        )
-
-        # See https://ai.google.dev/api/generate-content#MediaResolution for mediaResolution token counts
         if self.can_media_resolution:
             media_resolution = getattr(prompt.options, "media_resolution", None)
             if media_resolution is not None:
@@ -688,7 +662,6 @@ class _SharedGemini:
                 name=part["functionCall"]["name"],
                 arguments=part["functionCall"]["args"],
             )
-            # Store thought signature if present (required for Gemini 3 models)
             if "thoughtSignature" in part:
                 tool_call.thought_signature = part["thoughtSignature"]
             response.add_tool_call(tool_call)
@@ -701,18 +674,15 @@ class _SharedGemini:
         return ""
 
     def process_candidates(self, candidates, response):
-        # We only use the first candidate
         for part in candidates[0]["content"]["parts"]:
             yield self.process_part(part, response)
 
     def set_usage(self, response):
         try:
-            # Don't record the "content" key from that last candidate
             for candidate in response.response_json["candidates"]:
                 candidate.pop("content", None)
             usage = response.response_json.pop("usageMetadata")
             input_tokens = usage.pop("promptTokenCount", None)
-            # See https://github.com/simonw/llm-gemini/issues/75#issuecomment-2861827509
             candidates_token_count = usage.get("candidatesTokenCount") or 0
             thoughts_token_count = usage.get("thoughtsTokenCount") or 0
             output_tokens = candidates_token_count + thoughts_token_count
@@ -731,17 +701,21 @@ class _SharedGemini:
             pass
 
 
-class GeminiPro(_SharedGemini, llm.KeyModel):
-    def execute(self, prompt, stream, response, conversation, key):
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.gemini_model_id}:streamGenerateContent"
+class VertexGemini(_SharedVertexGemini, llm.Model):
+    def execute(self, prompt, stream, response, conversation):
+        project, location = _get_vertex_config()
+        url = _vertex_url(
+            location, project, self.gemini_model_id, "streamGenerateContent"
+        )
         gathered = []
         body = self.build_request_body(prompt, conversation)
+        headers = _get_auth_headers()
 
         with httpx.stream(
             "POST",
             url,
             timeout=prompt.options.timeout,
-            headers={"x-goog-api-key": self.get_key(key)},
+            headers=headers,
             json=body,
         ) as http_response:
             events = ijson.sendable_list()
@@ -761,23 +735,27 @@ class GeminiPro(_SharedGemini, llm.KeyModel):
                         gathered.append(event)
                     events.clear()
         response.response_json = gathered[-1]
-        resolved_model = gathered[-1]["modelVersion"]
-        response.set_resolved_model(resolved_model)
+        if "modelVersion" in gathered[-1]:
+            response.set_resolved_model(gathered[-1]["modelVersion"])
         self.set_usage(response)
 
 
-class AsyncGeminiPro(_SharedGemini, llm.AsyncKeyModel):
-    async def execute(self, prompt, stream, response, conversation, key):
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.gemini_model_id}:streamGenerateContent"
+class AsyncVertexGemini(_SharedVertexGemini, llm.AsyncModel):
+    async def execute(self, prompt, stream, response, conversation):
+        project, location = _get_vertex_config()
+        url = _vertex_url(
+            location, project, self.gemini_model_id, "streamGenerateContent"
+        )
         gathered = []
         body = self.build_request_body(prompt, conversation)
+        headers = _get_auth_headers()
 
         async with httpx.AsyncClient() as client:
             async with client.stream(
                 "POST",
                 url,
                 timeout=prompt.options.timeout,
-                headers={"x-goog-api-key": self.get_key(key)},
+                headers=headers,
                 json=body,
             ) as http_response:
                 events = ijson.sendable_list()
@@ -798,29 +776,34 @@ class AsyncGeminiPro(_SharedGemini, llm.AsyncKeyModel):
                             gathered.append(event)
                         events.clear()
         response.response_json = gathered[-1]
+        if "modelVersion" in gathered[-1]:
+            response.set_resolved_model(gathered[-1]["modelVersion"])
         self.set_usage(response)
 
 
 @llm.hookimpl
 def register_embedding_models(register):
-    register(GeminiEmbeddingModel("text-embedding-004", "text-embedding-004"))
-    # gemini-embedding-exp-03-07 in different truncation sizes
     register(
-        GeminiEmbeddingModel(
-            "gemini-embedding-exp-03-07", "gemini-embedding-exp-03-07"
+        VertexGeminiEmbeddingModel(
+            "vertex/text-embedding-004", "text-embedding-004"
+        )
+    )
+    register(
+        VertexGeminiEmbeddingModel(
+            "vertex/gemini-embedding-exp-03-07", "gemini-embedding-exp-03-07"
         ),
     )
     for i in (128, 256, 512, 1024, 2048):
         register(
-            GeminiEmbeddingModel(
-                f"gemini-embedding-exp-03-07-{i}", f"gemini-embedding-exp-03-07", i
+            VertexGeminiEmbeddingModel(
+                f"vertex/gemini-embedding-exp-03-07-{i}",
+                "gemini-embedding-exp-03-07",
+                i,
             ),
         )
 
 
-class GeminiEmbeddingModel(llm.EmbeddingModel):
-    needs_key = "gemini"
-    key_env_var = "LLM_GEMINI_KEY"
+class VertexGeminiEmbeddingModel(llm.EmbeddingModel):
     batch_size = 20
 
     def __init__(self, model_id, gemini_model_id, truncate=None):
@@ -829,23 +812,25 @@ class GeminiEmbeddingModel(llm.EmbeddingModel):
         self.truncate = truncate
 
     def embed_batch(self, items):
-        headers = {
-            "Content-Type": "application/json",
-            "x-goog-api-key": self.get_key(),
-        }
+        project, location = _get_vertex_config()
+        headers = _get_auth_headers()
+        headers["Content-Type"] = "application/json"
         data = {
             "requests": [
                 {
-                    "model": "models/" + self.gemini_model_id,
+                    "model": f"projects/{project}/locations/{location}/publishers/google/models/{self.gemini_model_id}",
                     "content": {"parts": [{"text": item}]},
                 }
                 for item in items
             ]
         }
+        url = _vertex_url(
+            location, project, self.gemini_model_id, "batchEmbedContents"
+        )
 
         with httpx.Client() as client:
             response = client.post(
-                f"https://generativelanguage.googleapis.com/v1beta/models/{self.gemini_model_id}:batchEmbedContents",
+                url,
                 headers=headers,
                 json=data,
                 timeout=None,
@@ -861,54 +846,40 @@ class GeminiEmbeddingModel(llm.EmbeddingModel):
 @llm.hookimpl
 def register_commands(cli):
     @cli.group()
-    def gemini():
-        "Commands relating to the llm-gemini plugin"
+    def vertex():
+        "Commands relating to the llm-vertex-gemini plugin"
 
-    @gemini.command()
-    @click.option("--key", help="API key to use")
+    @vertex.command()
     @click.option(
         "methods",
         "--method",
         multiple=True,
         help="Filter by supported generation methods",
     )
-    def models(key, methods):
+    def models(methods):
         """
-        List of Gemini models pulled from their API
+        List Gemini models available on Vertex AI
 
-        Use --method to filter by supported generation methods for example:
+        Use --method to filter by supported generation methods, for example:
 
-        llm gemini models --method generateContent --method embedContent
+        llm vertex models --method generateContent --method embedContent
         """
-        key = llm.get_key(key, "gemini", "LLM_GEMINI_KEY")
-        if not key:
-            raise click.ClickException(
-                "You must set the LLM_GEMINI_KEY environment variable or use --key"
-            )
-        url = f"https://generativelanguage.googleapis.com/v1beta/models"
-        response = httpx.get(url, headers={"x-goog-api-key": key})
+        project, location = _get_vertex_config()
+        headers = _get_auth_headers()
+        url = (
+            f"https://{location}-aiplatform.googleapis.com/v1beta1"
+            f"/publishers/google/models"
+        )
+        response = httpx.get(url, headers=headers)
         response.raise_for_status()
-        models = response.json()["models"]
+        models = response.json().get("models", [])
         if methods:
             models = [
                 model
                 for model in models
                 if any(
-                    method in model["supportedGenerationMethods"] for method in methods
+                    method in model.get("supportedGenerationMethods", [])
+                    for method in methods
                 )
             ]
         click.echo(json.dumps(models, indent=2))
-
-    @gemini.command()
-    @click.option("--key", help="API key to use")
-    def files(key):
-        "List of files uploaded to the Gemini API"
-        key = llm.get_key(key, "gemini", "LLM_GEMINI_KEY")
-        response = httpx.get(
-            f"https://generativelanguage.googleapis.com/v1beta/files?key={key}",
-        )
-        response.raise_for_status()
-        if "files" in response.json():
-            click.echo(json.dumps(response.json()["files"], indent=2))
-        else:
-            click.echo("No files uploaded to the Gemini API.", err=True)
